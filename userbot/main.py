@@ -1,9 +1,10 @@
 import os
 import asyncio
 import logging
+import signal
 from typing import Optional
 from dotenv import load_dotenv
-from telethon import TelegramClient, events, connection
+from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 
 load_dotenv()
@@ -84,10 +85,13 @@ def _register_handlers(cli: TelegramClient):
             log.error(f"Ошибка пересылки из '{chat}': {e}")
 
 
-async def run_session() -> bool:
+async def run_session(stop_event: asyncio.Event) -> bool:
     """Один цикл работы: подобрать прокси, подключиться, слушать.
     Возвращает True, если сессия прошла без падений (что в норме не бывает —
-    обычно завершается через keep-alive или disconnect)."""
+    обычно завершается через keep-alive или disconnect).
+
+    stop_event — выставляется обработчиком SIGTERM/SIGINT; при срабатывании
+    дисконнектим клиента, и run_until_disconnected возвращается."""
     proxy = await find_working_proxy(API_ID, API_HASH, SESSION_NAME, proxies)
     cli = _make_client(proxy)
 
@@ -113,18 +117,28 @@ async def run_session() -> bool:
 
     _register_handlers(cli)
 
-    # Фоновый keep-alive параллельно с прослушкой
+    # Watchdog: при выставлении stop_event разрываем соединение → run_until_disconnected вернётся.
+    async def stop_watcher():
+        await stop_event.wait()
+        log.info("Получен сигнал, отключаю клиента")
+        try:
+            await cli.disconnect()
+        except Exception:
+            pass
+
     ka_task = asyncio.create_task(keep_alive(cli))
+    sw_task = asyncio.create_task(stop_watcher())
     try:
         await cli.run_until_disconnected()
     except Exception as e:
         log.error(f"run_until_disconnected: {type(e).__name__}: {e}")
     finally:
-        ka_task.cancel()
-        try:
-            await ka_task
-        except (asyncio.CancelledError, Exception):
-            pass
+        for t in (ka_task, sw_task):
+            t.cancel()
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
         try:
             await cli.disconnect()
         except Exception:
@@ -150,15 +164,29 @@ async def main():
 
     log.info(f"Прокси в конфиге: {len(proxies)}")
 
-    attempt = 0
-    while True:
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig_name in ("SIGTERM", "SIGINT"):
         try:
-            success = await run_session()
+            loop.add_signal_handler(
+                getattr(signal, sig_name),
+                lambda s=sig_name: (log.info(f"Получен {s}, останавливаюсь..."), stop_event.set()),
+            )
+        except NotImplementedError:
+            pass  # Windows / не-asyncio loop
+
+    attempt = 0
+    while not stop_event.is_set():
+        try:
+            success = await run_session(stop_event)
         except SystemExit:
             raise
         except Exception as e:
             log.exception(f"Сессия упала с исключением: {e}")
             success = False
+
+        if stop_event.is_set():
+            break
 
         # Если сессия отработала и упала по keep-alive/disconnect — пробуем
         # быстро (сбрасываем счётчик попыток). Если start() сразу упал —
@@ -172,7 +200,14 @@ async def main():
 
         log.warning(f"Сессия завершена. Жду {delay}с и пробую снова "
                     f"(включая повторный выбор прокси)")
-        await asyncio.sleep(delay)
+        # Прерываемое ожидание: при сигнале выходим из цикла сразу.
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            break
+        except asyncio.TimeoutError:
+            pass
+
+    log.info("Userbot остановлен.")
 
 
 if __name__ == "__main__":

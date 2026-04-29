@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from pathlib import Path
 from threading import Lock
 
@@ -14,7 +15,9 @@ class Storage:
         "<chat_id>": {
           "name": "...",
           "keys": ["sub_id", ...],
-          "heartbeat_hours": 24    # опционально
+          "heartbeat_hours": 24,        # опционально
+          "last_heartbeat_ts": 1700.5,  # опционально, epoch seconds
+          "blocked": true               # опционально, пользователь заблокировал бота
         }
       }
     """
@@ -26,13 +29,18 @@ class Storage:
         self._load()
 
     def _load(self):
-        if self.path.exists():
+        if not self.path.exists():
+            self._data = {}
+            return
+        try:
+            self._data = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception as e:
+            backup = self.path.with_name(f"{self.path.name}.broken-{int(time.time())}")
             try:
-                self._data = json.loads(self.path.read_text(encoding="utf-8"))
-            except Exception as e:
-                log.error(f"Не удалось прочитать {self.path}: {e}")
-                self._data = {}
-        else:
+                self.path.rename(backup)
+                log.error(f"Не удалось прочитать {self.path}: {e}; перенёс в {backup}")
+            except Exception as e2:
+                log.error(f"Не удалось прочитать {self.path}: {e}; и не смог сделать бэкап: {e2}")
             self._data = {}
 
     def _save(self):
@@ -41,7 +49,8 @@ class Storage:
         tmp.replace(self.path)
 
     def get(self, chat_id: int) -> dict | None:
-        return self._data.get(str(chat_id))
+        with self._lock:
+            return self._data.get(str(chat_id))
 
     def ensure_user(self, chat_id: int, name: str):
         with self._lock:
@@ -87,18 +96,53 @@ class Storage:
             return count
 
     def keys_of(self, chat_id: int) -> list[str]:
-        user = self._data.get(str(chat_id))
-        return list(user["keys"]) if user else []
+        with self._lock:
+            user = self._data.get(str(chat_id))
+            return list(user["keys"]) if user else []
 
     def recipients_for(self, matched_keys: set[str]) -> list[int]:
-        result = []
-        for chat_id_str, user in self._data.items():
-            if set(user.get("keys", [])) & matched_keys:
-                result.append(int(chat_id_str))
-        return result
+        """Возвращает chat_id пользователей, у кого есть пересечение с matched_keys.
+        Заблокировавшие бота пропускаются."""
+        with self._lock:
+            result = []
+            for chat_id_str, user in self._data.items():
+                if user.get("blocked"):
+                    continue
+                if set(user.get("keys", [])) & matched_keys:
+                    result.append(int(chat_id_str))
+            return result
 
     def all_users(self) -> list[tuple[int, dict]]:
-        return [(int(k), v) for k, v in self._data.items()]
+        with self._lock:
+            return [(int(k), v) for k, v in self._data.items()]
+
+    def all_active_recipients(self) -> list[int]:
+        """chat_id всех пользователей, не заблокировавших бота.
+        Используется для broadcast-рассылок."""
+        with self._lock:
+            return [int(k) for k, user in self._data.items() if not user.get("blocked")]
+
+    # ---------- blocked ----------
+
+    def mark_blocked(self, chat_id: int, blocked: bool):
+        """Помечает / снимает пометку «заблокировал бота».
+        Заблокированные пропускаются в recipients_for и all_with_heartbeat."""
+        with self._lock:
+            user = self._data.get(str(chat_id))
+            if user is None:
+                return
+            if blocked:
+                if not user.get("blocked"):
+                    user["blocked"] = True
+                    self._save()
+            else:
+                if user.pop("blocked", None) is not None:
+                    self._save()
+
+    def is_blocked(self, chat_id: int) -> bool:
+        with self._lock:
+            user = self._data.get(str(chat_id))
+            return bool(user and user.get("blocked"))
 
     # ---------- heartbeat ----------
 
@@ -110,21 +154,44 @@ class Storage:
                 return
             if hours is None or hours == 0:
                 user.pop("heartbeat_hours", None)
+                user.pop("last_heartbeat_ts", None)
             else:
                 user["heartbeat_hours"] = int(hours)
             self._save()
 
     def get_heartbeat(self, chat_id: int) -> int | None:
-        user = self._data.get(str(chat_id))
-        if not user:
-            return None
-        return user.get("heartbeat_hours")
+        with self._lock:
+            user = self._data.get(str(chat_id))
+            if not user:
+                return None
+            return user.get("heartbeat_hours")
 
     def all_with_heartbeat(self) -> list[tuple[int, int]]:
-        """Возвращает [(chat_id, hours), ...] для всех, у кого включён heartbeat."""
-        out = []
-        for chat_id_str, user in self._data.items():
-            h = user.get("heartbeat_hours")
-            if h:
-                out.append((int(chat_id_str), int(h)))
-        return out
+        """Возвращает [(chat_id, hours), ...] для всех, у кого включён heartbeat
+        и кто не заблокировал бота."""
+        with self._lock:
+            out = []
+            for chat_id_str, user in self._data.items():
+                if user.get("blocked"):
+                    continue
+                h = user.get("heartbeat_hours")
+                if h:
+                    out.append((int(chat_id_str), int(h)))
+            return out
+
+    def get_last_heartbeat(self, chat_id: int) -> float | None:
+        """Время последней успешной отправки heartbeat (epoch seconds), или None."""
+        with self._lock:
+            user = self._data.get(str(chat_id))
+            if not user:
+                return None
+            v = user.get("last_heartbeat_ts")
+            return float(v) if v else None
+
+    def set_last_heartbeat(self, chat_id: int, ts: float):
+        with self._lock:
+            user = self._data.get(str(chat_id))
+            if user is None:
+                return
+            user["last_heartbeat_ts"] = float(ts)
+            self._save()
