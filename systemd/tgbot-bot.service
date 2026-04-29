@@ -1,0 +1,22 @@
+[Unit]
+Description=Telegram Bot (notifier dispatcher)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgbot
+Group=tgbot
+WorkingDirectory=/home/tgbot/notifier/bot
+ExecStart=/home/tgbot/notifier/bot/venv/bin/python /home/tgbot/notifier/bot/main.py
+
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tgbot-bot
+
+[Install]
+WantedBy=multi-user.target

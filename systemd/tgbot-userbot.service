@@ -1,0 +1,22 @@
+[Unit]
+Description=Telegram Userbot (forwards channel posts to bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgbot
+Group=tgbot
+WorkingDirectory=/home/tgbot/notifier/userbot
+ExecStart=/home/tgbot/notifier/userbot/venv/bin/python /home/tgbot/notifier/userbot/main.py
+
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tgbot-userbot
+
+[Install]
+WantedBy=multi-user.target

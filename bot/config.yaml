@@ -1,0 +1,35 @@
+# User-id админа бота. Только он видит /admin и может править подписки.
+admin: 0
+
+# Подписки: id (для системы) → название и список слов-фильтров.
+rules:
+  python_jobs:
+    name: "Python-вакансии"
+    words:
+      - python
+      - django
+      - fastapi
+      - бэкенд
+
+  ml:
+    name: "Machine Learning"
+    words:
+      - machine learning
+      - нейросет
+      - ml-инженер
+      - llm
+
+  remote:
+    name: "Удалённая работа"
+    words:
+      - удалёнк
+      - удаленк
+      - remote
+      - relocate
+
+  urgent:
+    name: "🚨 Срочное"
+    words:
+      - срочно
+      - asap
+      - emergency
